@@ -13,6 +13,15 @@ class PhotoQueueTest {
     private val quality = mapOf(6L to PhotoQuality(0f, 1f, 0f, 0f), 5L to PhotoQuality(0.7f, 0f, 0f, 0f))
 
     @Test
+    fun deferringUnreadablePhotoDoesNotCountItAsReviewed() {
+        val queue = PhotoQueue(photos, index = 2).deferCurrent()
+        assertEquals(2, queue.index)
+        assertEquals(listOf(1L, 2L, 4L, 5L, 6L, 3L), queue.photos.map { it.id })
+        val last = queue.copy(index = 5)
+        assertEquals(last, last.deferCurrent())
+    }
+
+    @Test
     fun personalPreferencesReorderPendingPhotosAndProtectVisibleCards() {
         val reordered = PhotoQueue(photos).reorder(smart, emptyMap(), preserveVisible = true,
             personalScores = mapOf(6L to 0.8f, 3L to -0.5f))

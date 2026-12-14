@@ -54,7 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-private const val PRELOAD_AHEAD = 10
+private const val PRELOAD_AHEAD = 3
 private const val MAX_UNDO_HISTORY = 10
 
 data class ProgressResetState(
@@ -73,7 +73,7 @@ data class DeletePreparation(
 
 data class SwipeUiState(
     val currentPhoto: MediaPhoto? = null,
-    val nextPhoto: MediaPhoto? = null,
+    val upcomingPhotos: List<MediaPhoto> = emptyList(),
     val progress: Pair<Int, Int> = 0 to 0,
     val isDone: Boolean = false,
     val sortOrder: SortOrder = SortOrder.default,
@@ -81,7 +81,9 @@ data class SwipeUiState(
     val canUndo: Boolean = false,
     val undoing: Boolean = false,
     val undoError: String? = null
-)
+) {
+    val nextPhoto: MediaPhoto? get() = upcomingPhotos.firstOrNull()
+}
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val modelRepository = EmbeddingModelRepository.getInstance(application)
@@ -157,9 +159,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val nextPhoto = _queue.map { it.next }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-    val photosToPreload = _queue.map { queue ->
-        (1..PRELOAD_AHEAD).mapNotNull { queue.photos.getOrNull(queue.index + it) }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val markedPhotos = combine(_allPhotos, _markedAt) { photos, markedAt ->
         photos.filter { it.id in markedAt }
             .sortedWith(compareByDescending<MediaPhoto> { markedAt.getValue(it.id) }.thenByDescending { it.id })
@@ -551,18 +550,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 UnwantedPhotoScorer.score(analysisResults[it.id], currentPersonalScores()[it.id] ?: 0f, settings).reason
             }
         } else null
-        // A single emission switches the photo and its caption together, including an absent caption.
-        _swipeUiState.value = SwipeUiState(queue.current, queue.next, queue.index to queue.photos.size,
+        // Keep the caption and preload window in sync even when a sort changes the queue.
+        val upcoming = (1..PRELOAD_AHEAD).mapNotNull { queue.photos.getOrNull(queue.index + it) }
+        _swipeUiState.value = SwipeUiState(queue.current, upcoming, queue.index to queue.photos.size,
             _allPhotos.value.isNotEmpty() && queue.index >= queue.photos.size, settings.sortOrder, reason,
             canUndo = undoHistory.isNotEmpty() && !undoing, undoing = undoing, undoError = undoError)
     }
 
-    fun markForDeletion() = reviewCurrent(PhotoReviewStatus.TRASH)
-    fun keep() = reviewCurrent(PhotoReviewStatus.KEPT)
+    fun markForDeletion(photo: MediaPhoto? = _queue.value.current) = reviewCurrent(photo, PhotoReviewStatus.TRASH)
+    fun keep(photo: MediaPhoto? = _queue.value.current) = reviewCurrent(photo, PhotoReviewStatus.KEPT)
 
-    private fun reviewCurrent(status: PhotoReviewStatus) {
-        if (undoing || _isLoading.value || _deletePreparation.value.running || _pendingDeleteSender.value != null) return
-        val photo = _queue.value.current ?: return
+    private fun canReview(photo: MediaPhoto) = !undoing && !_isLoading.value &&
+        !_deletePreparation.value.running && _pendingDeleteSender.value == null && photo == _queue.value.current
+
+    fun deferPhoto(photo: MediaPhoto) {
+        if (!canReview(photo)) return
+        _queue.update { it.deferCurrent() }
+        publishSwipeState()
+    }
+
+    private fun reviewCurrent(photo: MediaPhoto?, status: PhotoReviewStatus) {
+        if (photo == null || !canReview(photo)) return
         undoHistory.add(photo)
         if (undoHistory.size > MAX_UNDO_HISTORY) undoHistory.removeAt(0)
         undoError = null

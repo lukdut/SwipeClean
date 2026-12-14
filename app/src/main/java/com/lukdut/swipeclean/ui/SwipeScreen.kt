@@ -7,6 +7,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -39,7 +40,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,9 +73,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -85,13 +91,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import coil.ImageLoader
+import coil.compose.AsyncImagePainter
 import coil.imageLoader
-import coil.request.ImageRequest
-import coil.size.Size
 import com.lukdut.swipeclean.data.MediaPhoto
 import com.lukdut.swipeclean.data.SortOrder
-import com.lukdut.swipeclean.data.reviewKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Date
@@ -102,12 +106,15 @@ private const val SWIPE_THRESHOLD_FRACTION = 0.35f
 private const val ROTATION_MAX_DEG = 18f
 private const val DISMISS_DURATION_MS = 280
 
-private data class DismissedPhoto(
+private class DismissedPhoto(
     val photo: MediaPhoto,
+    val painter: Painter,
     val startOffset: Offset,
     val keep: Boolean,
     val zoomState: PhotoZoomState
-)
+) {
+    var coversCenter by mutableStateOf(true)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,13 +127,11 @@ fun SwipeScreen(
 ) {
     val swipeState by viewModel.swipeUiState.collectAsState()
     val currentPhoto = swipeState.currentPhoto
-    val nextPhoto = swipeState.nextPhoto
     val markedCount by viewModel.markedCount.collectAsState()
     val progress = swipeState.progress
     val isDone = swipeState.isDone
     val isLoading by viewModel.isLoading.collectAsState()
     val sortOrder = swipeState.sortOrder
-    val photosToPreload by viewModel.photosToPreload.collectAsState()
     val analysis by viewModel.analysisProgress.collectAsState()
     val hasAnalysisResults by viewModel.hasAnalysisResults.collectAsState()
     val priorityReason = swipeState.priorityReason
@@ -143,18 +148,6 @@ fun SwipeScreen(
     DisposableEffect(viewModel) {
         viewModel.setReviewVisible(true)
         onDispose { viewModel.setReviewVisible(false) }
-    }
-
-    val context = LocalContext.current
-    LaunchedEffect(photosToPreload) {
-        photosToPreload.forEach { photo ->
-            val request = ImageRequest.Builder(context)
-                .data(photo.uri)
-                .size(Size.ORIGINAL)
-                .memoryCacheKey(photo.reviewKey())
-                .build()
-            context.imageLoader.enqueue(request)
-        }
     }
 
     Scaffold(
@@ -263,11 +256,12 @@ fun SwipeScreen(
                 isDone -> DoneContent(markedCount = markedCount, onOpenTrash = onOpenTrash,
                     canUndo = swipeState.canUndo, undoing = swipeState.undoing, onUndo = viewModel::undoLastReview)
                 currentPhoto != null -> SwipeContent(
-                    currentPhoto = currentPhoto!!,
-                    nextPhoto = nextPhoto,
+                    currentPhoto = currentPhoto,
+                    upcomingPhotos = swipeState.upcomingPhotos,
                     progress = progress,
-                    onDelete = { viewModel.markForDeletion() },
-                    onKeep = { viewModel.keep() },
+                    onDelete = { viewModel.markForDeletion(currentPhoto) },
+                    onKeep = { viewModel.keep(currentPhoto) },
+                    onDefer = { viewModel.deferPhoto(currentPhoto) },
                     canUndo = swipeState.canUndo,
                     actionsEnabled = !swipeState.undoing,
                     onUndo = viewModel::undoLastReview,
@@ -350,32 +344,43 @@ private fun DoneContent(markedCount: Int, onOpenTrash: () -> Unit,
 @Composable
 internal fun SwipeContent(
     currentPhoto: MediaPhoto,
-    nextPhoto: MediaPhoto?,
+    upcomingPhotos: List<MediaPhoto>,
     progress: Pair<Int, Int>,
     onDelete: () -> Unit,
     onKeep: () -> Unit,
     canUndo: Boolean = false,
     actionsEnabled: Boolean = true,
     onUndo: () -> Unit = {},
+    onDefer: (() -> Unit)? = null,
     priorityReason: String? = null,
-    showPriorityReason: Boolean = true
+    showPriorityReason: Boolean = true,
+    imageLoader: ImageLoader = LocalContext.current.imageLoader
 ) {
+    var attempt by remember(currentPhoto) { mutableIntStateOf(0) }
+    val previews = rememberSwipePreviews(currentPhoto, upcomingPhotos, attempt, imageLoader)
+    val state = previews.first().state
+    val painter = (state as? AsyncImagePainter.State.Success)?.painter
+    val nextPhoto = upcomingPhotos.firstOrNull()
+    var drawn by remember(currentPhoto, painter) { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     val dismissedPhotos = remember { mutableStateListOf<DismissedPhoto>() }
     val zoomState = remember(currentPhoto) { PhotoZoomState() }
     var dragOffset by remember(currentPhoto) { mutableStateOf(Offset.Zero) }
     var isDragging by remember(currentPhoto) { mutableStateOf(false) }
     var isDismissed by remember(currentPhoto) { mutableStateOf(false) }
+    val canReview = actionsEnabled && !isDismissed && painter != null && drawn &&
+        dismissedPhotos.none { it.coversCenter }
     var returnAnimation by remember(currentPhoto) { mutableStateOf<Job?>(null) }
     val animatedOffset = remember(currentPhoto) { Animatable(Offset.Zero, Offset.VectorConverter) }
     val visualOffset = if (isDragging) dragOffset else animatedOffset.value
 
     fun dismissPhoto(keep: Boolean) {
-        if (isDismissed || !actionsEnabled) return
+        if (isDismissed || !canReview) return
         isDismissed = true
         returnAnimation?.cancel()
         dismissedPhotos += DismissedPhoto(
             photo = currentPhoto,
+            painter = painter,
             startOffset = if (isDragging) dragOffset else animatedOffset.value,
             keep = keep,
             zoomState = zoomState
@@ -437,25 +442,29 @@ internal fun SwipeContent(
                 .coerceIn(-1f, 1f)
 
             // Back card — scale up as the front card moves away
-            if (nextPhoto != null) {
+            if (nextPhoto != null && swipeFraction != 0f) {
                 val backScale = 0.92f + 0.08f * abs(swipeFraction).coerceIn(0f, 1f)
-                PhotoCard(
-                    photo = nextPhoto,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { scaleX = backScale; scaleY = backScale }
-                )
+                val nextState = previews[1].state
+                Box(Modifier.fillMaxSize().clearAndSetSemantics { }
+                    .graphicsLayer { scaleX = backScale; scaleY = backScale }) {
+                    if (nextState is AsyncImagePainter.State.Success) {
+                        PhotoCard(nextPhoto, nextState.painter, Modifier.fillMaxSize())
+                    } else {
+                        PhotoPlaceholder(failed = nextState is AsyncImagePainter.State.Error)
+                    }
+                }
             }
 
             // Keep the touch target still while the photo moves underneath the finger.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(currentPhoto) {
+                    .pointerInput(currentPhoto, canReview) {
+                        if (!canReview) return@pointerInput
                         detectTapGestures(onTap = { if (!isDismissed) zoomState.reset() })
                     }
-                    .pointerInput(currentPhoto, cardWidthPx, actionsEnabled) {
-                        if (!actionsEnabled) return@pointerInput
+                    .pointerInput(currentPhoto, cardWidthPx, canReview) {
+                        if (!canReview) return@pointerInput
                         detectPhotoGestures(
                             isZoomed = { zoomState.isZoomed },
                             onTransformStart = { returnToCenter() },
@@ -482,13 +491,25 @@ internal fun SwipeContent(
                         )
                     }
             ) {
-                if (!isDismissed) {
+                if (painter == null) {
+                    PhotoPlaceholder(
+                        failed = state is AsyncImagePainter.State.Error,
+                        onRetry = { attempt++ },
+                        onDefer = onDefer?.takeIf { nextPhoto != null && actionsEnabled }
+                    )
+                } else if (!isDismissed) {
                     PhotoCard(
                         photo = currentPhoto,
+                        painter = painter,
                         swipeFraction = swipeFraction,
                         zoomState = zoomState,
                         modifier = Modifier
                             .fillMaxSize()
+                            .drawWithContent {
+                                drawContent()
+                                // Success alone can arrive before the first frame is visible.
+                                drawn = true
+                            }
                             .offset { IntOffset(visualOffset.x.roundToInt(), visualOffset.y.roundToInt()) }
                             .graphicsLayer {
                                 rotationZ = (visualOffset.x / cardWidthPx) * ROTATION_MAX_DEG
@@ -498,7 +519,7 @@ internal fun SwipeContent(
             }
 
             dismissedPhotos.forEach { dismissed ->
-                key(dismissed.photo.id) {
+                key(dismissed) {
                     DismissedPhotoCard(
                         dismissed = dismissed,
                         cardWidthPx = cardWidthPx,
@@ -529,10 +550,14 @@ internal fun SwipeContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            FloatingActionButton(
+            FilledTonalIconButton(
                 onClick = { dismissPhoto(keep = false) },
-                containerColor = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                enabled = canReview,
+                shape = FloatingActionButtonDefaults.shape,
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ),
                 modifier = Modifier.size(60.dp)
             ) {
                 Icon(Icons.Default.Delete, contentDescription = "Удалить", modifier = Modifier.size(28.dp))
@@ -557,10 +582,14 @@ internal fun SwipeContent(
                 }
             }
 
-            FloatingActionButton(
+            FilledTonalIconButton(
                 onClick = { dismissPhoto(keep = true) },
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                enabled = canReview,
+                shape = FloatingActionButtonDefaults.shape,
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
                 modifier = Modifier.size(60.dp)
             ) {
                 Icon(Icons.Default.Favorite, contentDescription = "Оставить", modifier = Modifier.size(28.dp))
@@ -623,12 +652,17 @@ private fun DismissedPhotoCard(
     val direction = if (dismissed.keep) 1f else -1f
 
     LaunchedEffect(dismissed, cardWidthPx) {
-        offsetX.animateTo(direction * cardWidthPx * 1.6f, tween(DISMISS_DURATION_MS))
+        offsetX.animateTo(direction * cardWidthPx * 1.6f, tween(DISMISS_DURATION_MS)) {
+            // Button dismissals start at the center. Allow the next action once the
+            // outgoing card clears the middle, while the rest of its animation runs.
+            if (value * direction >= cardWidthPx * 0.7f) dismissed.coversCenter = false
+        }
         onFinished()
     }
 
     PhotoCard(
         photo = dismissed.photo,
+        painter = dismissed.painter,
         swipeFraction = (offsetX.value / (cardWidthPx * SWIPE_THRESHOLD_FRACTION)).coerceIn(-1f, 1f),
         zoomState = dismissed.zoomState,
         modifier = Modifier
@@ -717,8 +751,29 @@ internal fun SortMenu(
 }
 
 @Composable
+private fun PhotoPlaceholder(failed: Boolean, onRetry: (() -> Unit)? = null, onDefer: (() -> Unit)? = null) {
+    Column(
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)
+    ) {
+        if (failed) {
+            Text("Не удалось загрузить фото", style = MaterialTheme.typography.titleMedium)
+            Row {
+                if (onRetry != null) TextButton(onClick = onRetry) { Text("Повторить") }
+                if (onDefer != null) TextButton(onClick = onDefer) { Text("Отложить") }
+            }
+        } else {
+            CircularProgressIndicator()
+            Text("Загружаем фото…", style = MaterialTheme.typography.bodyLarge)
+        }
+    }
+}
+
+@Composable
 private fun PhotoCard(
     photo: MediaPhoto,
+    painter: Painter,
     modifier: Modifier = Modifier,
     swipeFraction: Float = 0f,
     zoomState: PhotoZoomState? = null
@@ -727,11 +782,11 @@ private fun PhotoCard(
         // Hide the next photo behind the fitted image's margins without a visible card frame.
         modifier = modifier.background(MaterialTheme.colorScheme.background).clipToBounds()
     ) {
-        AsyncImage(
-            model = photo.imageRequest(),
+        zoomState?.imageSize = painter.intrinsicSize
+        Image(
+            painter = painter,
             contentDescription = photo.displayName,
             contentScale = ContentScale.Fit,
-            onSuccess = { zoomState?.imageSize = it.painter.intrinsicSize },
             modifier = Modifier
                 .fillMaxSize()
                 .semantics {

@@ -1,5 +1,7 @@
 package com.lukdut.swipeclean.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -13,6 +15,8 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -20,9 +24,20 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import coil.size.Size
 import com.lukdut.swipeclean.data.MediaPhoto
+import com.lukdut.swipeclean.data.reviewKey
 import com.lukdut.swipeclean.ui.theme.SwipeCleanTheme
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,10 +47,34 @@ class SwipeContentTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val photos = (1L..5L).map { id ->
-        MediaPhoto(id, Uri.EMPTY, "Photo $id", 0L, 0L)
-    }
+    private val photos = mutableListOf<MediaPhoto>()
     private val reviewed = mutableListOf<Pair<Long, Boolean>>()
+
+    @Before
+    fun preparePhotos() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val bitmap = Bitmap.createBitmap(32, 48, Bitmap.Config.ARGB_8888)
+        try {
+            for (id in 1L..5L) {
+                val file = File.createTempFile("swipe-", ".png", context.cacheDir)
+                bitmap.eraseColor(Color.rgb(id.toInt() * 40, 100, 160))
+                file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                val photo = MediaPhoto(id, Uri.fromFile(file), "Photo $id", 0L, file.length())
+                photos += photo
+                // Preload real images as SwipeScreen does, keeping I/O outside the timed gestures.
+                val request = ImageRequest.Builder(context).data(photo.uri).size(Size.ORIGINAL)
+                    .memoryCacheKey("swipe:${photo.reviewKey()}").build()
+                check(context.imageLoader.execute(request) is SuccessResult)
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @After
+    fun removePhotos() {
+        photos.forEach { File(checkNotNull(it.uri.path)).delete() }
+    }
 
     @Test
     fun pinchZoomsAndPansWithoutReviewing() {
@@ -133,6 +172,7 @@ class SwipeContentTest {
         nextFrame()
         assertScale(id = 1, percent = 100)
 
+        awaitReviewActions()
         swipePhoto(id = 1, keep = false)
         compose.runOnIdle { assertEquals(listOf(1L to false), reviewed) }
     }
@@ -214,6 +254,7 @@ class SwipeContentTest {
         swipePhoto(id = 1, keep = true)
         compose.runOnIdle { assertEquals(listOf(1L to true), reviewed) }
 
+        awaitReviewActions()
         swipePhoto(id = 2, keep = false)
         compose.runOnIdle {
             assertEquals(listOf(1L to true, 2L to false), reviewed)
@@ -233,6 +274,11 @@ class SwipeContentTest {
 
         compose.onNodeWithContentDescription("Оставить").performClick()
         nextFrame()
+        // The preloaded photo is drawn underneath the outgoing card.
+        compose.onNodeWithContentDescription("Photo 2").assertExists()
+        compose.onNodeWithContentDescription("Удалить").assertIsNotEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(1L to true), reviewed) }
+        awaitReviewActions()
         compose.onNodeWithContentDescription("Удалить").performClick()
         nextFrame()
 
@@ -280,6 +326,7 @@ class SwipeContentTest {
         compose.onNodeWithText("1 / 5").assertExists()
         compose.onNodeWithContentDescription("Отменить последнее действие").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Photo 1").assertExists()
+        awaitReviewActions()
         compose.onNodeWithContentDescription("Удалить").performClick()
         nextFrame()
         compose.mainClock.advanceTimeBy(1_000)
@@ -300,7 +347,7 @@ class SwipeContentTest {
             SwipeCleanTheme {
                 SwipeContent(
                     currentPhoto = photos[index],
-                    nextPhoto = photos.getOrNull(index + 1),
+                    upcomingPhotos = photos.drop(index + 1).take(3),
                     progress = index to photos.size,
                     onDelete = { review(false) },
                     onKeep = { review(true) },
@@ -313,8 +360,22 @@ class SwipeContentTest {
                 )
             }
         }
-        compose.waitForIdle()
+        awaitReviewActions()
         compose.mainClock.autoAdvance = false
+    }
+
+    private fun awaitReviewActions() {
+        val start = compose.mainClock.currentTime
+        val buttons = (hasContentDescription("Удалить") or hasContentDescription("Оставить")) and isEnabled()
+        compose.waitUntil(timeoutMillis = 5_000) {
+            val ready = compose.onAllNodes(buttons).fetchSemanticsNodes().size == 2
+            if (!ready && !compose.mainClock.autoAdvance) compose.mainClock.advanceTimeByFrame()
+            ready
+        }
+        if (!compose.mainClock.autoAdvance) {
+            // Leave time for the second gesture and undo before the 280 ms exit animation ends.
+            assertTrue("Preloaded photo took too long to become actionable", compose.mainClock.currentTime - start < 128)
+        }
     }
 
     private fun swipePhoto(id: Long, keep: Boolean) {

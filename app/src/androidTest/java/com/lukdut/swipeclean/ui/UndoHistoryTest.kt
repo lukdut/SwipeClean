@@ -70,11 +70,22 @@ class UndoHistoryTest {
             }
             await { !viewModel.isLoading.value && viewModel.swipeUiState.value.currentPhoto != null }
             activity.onActivity {
+                val initial = viewModel.swipeUiState.value
+                assertEquals(3, initial.upcomingPhotos.size)
                 repeat(12) { index ->
                     val photo = checkNotNull(viewModel.swipeUiState.value.currentPhoto)
                     check(photo.id in ids) { "Expected a test photo" }
                     reviewed += photo
                     if (index % 2 == 0) viewModel.keep() else viewModel.markForDeletion()
+                    if (index == 0) {
+                        val advanced = viewModel.swipeUiState.value
+                        assertEquals(initial.nextPhoto, advanced.currentPhoto)
+                        assertEquals(initial.upcomingPhotos.drop(1), advanced.upcomingPhotos.take(2))
+                        // A late event from the previous card cannot decide the next photo.
+                        viewModel.markForDeletion(photo)
+                        viewModel.keep(photo)
+                        assertEquals(advanced, viewModel.swipeUiState.value)
+                    }
                 }
             }
             for (index in 11 downTo 2) {
