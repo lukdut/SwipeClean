@@ -11,14 +11,12 @@
 
     <!-- API 33+ -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <!-- API 28-32 -->
+    <!-- API 34+ may grant access only to user-selected images. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <!-- API 30-32 -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <!-- API 28-29: needed for direct deletion via ContentResolver -->
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
 
     <application
         android:allowBackup="true"

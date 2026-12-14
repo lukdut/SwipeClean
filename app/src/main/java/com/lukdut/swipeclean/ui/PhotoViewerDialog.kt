@@ -56,7 +56,7 @@ fun PhotoViewerDialog(
                 .background(Color.Black)
         ) {
             AsyncImage(
-                model = photo.uri,
+                model = photo.imageRequest(),
                 contentDescription = photo.displayName,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

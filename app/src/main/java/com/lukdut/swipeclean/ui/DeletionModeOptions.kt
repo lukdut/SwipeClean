@@ -1,6 +1,5 @@
 package com.lukdut.swipeclean.ui
 
-import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,7 +21,7 @@ import com.lukdut.swipeclean.data.DeletionMode
 internal fun DeletionModeOptions(
     selected: DeletionMode,
     onSelect: (DeletionMode) -> Unit,
-    systemTrashSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    systemTrashSupported: Boolean = true
 ) {
     Column(Modifier.selectableGroup()) {
         DeletionMode.entries.forEach { mode ->

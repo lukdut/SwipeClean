@@ -1,6 +1,5 @@
 package com.lukdut.swipeclean.ui
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,11 +74,14 @@ fun TrashScreen(
     val settings by viewModel.settings.collectAsState()
     val showModePrompt by viewModel.deletionModePrompt.collectAsState()
     val pendingRequest by viewModel.pendingDeleteSender.collectAsState()
-    val actionsEnabled = !preparation.running && pendingRequest == null
-    val systemTrashUnavailable = settings.deletionMode == DeletionMode.SYSTEM_TRASH &&
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+    val loading by viewModel.isLoading.collectAsState()
+    val loadError by viewModel.loadError.collectAsState()
+    val actionsEnabled = !loading && loadError == null && !preparation.running && pendingRequest == null
     val contentResolver = LocalContext.current.contentResolver
-    var viewerPhoto by remember { mutableStateOf<com.lukdut.swipeclean.data.MediaPhoto?>(null) }
+    var viewerPhoto by remember { mutableStateOf<MediaPhoto?>(null) }
+    LaunchedEffect(markedPhotos, loading) {
+        viewerPhoto = viewerPhoto?.takeIf { !loading && it in markedPhotos }
+    }
 
     if (showModePrompt) {
         DeletionModeDialog(
@@ -87,7 +91,7 @@ fun TrashScreen(
         )
     }
 
-    viewerPhoto?.let { photo ->
+    viewerPhoto?.takeIf { !loading && it in markedPhotos }?.let { photo ->
         PhotoViewerDialog(
             photo = photo,
             onDismiss = { viewerPhoto = null }
@@ -114,14 +118,28 @@ fun TrashScreen(
             )
         },
         bottomBar = {
-            if (markedPhotos.isNotEmpty()) {
+            if (preparation.running) {
+                Surface {
+                    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)) {
+                        if (preparation.saving) {
+                            Text("Обновляем корзину…")
+                        } else {
+                            Text("Подготавливаем фото: ${preparation.completed} из ${preparation.total}",
+                                style = MaterialTheme.typography.bodyMedium)
+                            LinearProgressIndicator(progress = {
+                                preparation.completed.toFloat() / preparation.total.coerceAtLeast(1)
+                            }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+                            TextButton(onClick = viewModel::cancelDeletePreparation) { Text("Отменить подготовку") }
+                        }
+                    }
+                }
+            } else if (!loading && loadError == null && markedPhotos.isNotEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface
                 ) {
                     Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 8.dp)) {
                         Text(
                             text = when {
-                                systemTrashUnavailable -> "На этой версии Android системная корзина недоступна. Выберите способ удаления."
                                 settings.deletionMode == DeletionMode.SYSTEM_TRASH ->
                                     "Фото будут перемещены в системную корзину. Место освободится после окончательного удаления."
                                 else -> "Фото будут удалены навсегда, без возможности восстановления через корзину."
@@ -130,13 +148,10 @@ fun TrashScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (preparation.running) {
-                            Text("Подготавливаем фото: ${preparation.completed} из ${preparation.total}",
-                                modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium)
-                            LinearProgressIndicator(progress = {
-                                preparation.completed.toFloat() / preparation.total.coerceAtLeast(1)
-                            }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-                            TextButton(onClick = viewModel::cancelDeletePreparation) { Text("Отменить подготовку") }
+                        if (markedPhotos.size > MEDIA_REQUEST_LIMIT) {
+                            Text("Android запросит подтверждение частями, по $MEDIA_REQUEST_LIMIT фото или меньше. " +
+                                "При отмене оставшиеся фото останутся здесь.",
+                                modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
                         }
                         preparation.error?.let { Text(it, color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(horizontal = 16.dp)) }
@@ -176,7 +191,6 @@ fun TrashScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(when {
-                                    systemTrashUnavailable -> "Выбрать режим"
                                     settings.deletionMode == DeletionMode.SYSTEM_TRASH -> "В системную корзину"
                                     else -> "Удалить навсегда"
                                 })
@@ -187,8 +201,16 @@ fun TrashScreen(
             }
         }
     ) { padding ->
-        if (markedPhotos.isEmpty()) {
-            EmptyTrash(modifier = Modifier.padding(padding))
+        if (loading || loadError != null || (markedPhotos.isEmpty() && (preparation.running || pendingRequest != null))) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                if (loadError == null) CircularProgressIndicator()
+                else Column(Modifier.padding(24.dp)) {
+                    Text(loadError.orEmpty())
+                    TextButton(onClick = viewModel::loadPhotos) { Text("Повторить") }
+                }
+            }
+        } else if (markedPhotos.isEmpty()) {
+            EmptyTrash(modifier = Modifier.padding(padding), message = preparation.error)
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
@@ -217,7 +239,7 @@ internal fun DeletionModeDialog(
     initialMode: DeletionMode,
     onConfirm: (DeletionMode) -> Unit,
     onDismiss: () -> Unit,
-    systemTrashSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    systemTrashSupported: Boolean = true
 ) {
     var selected by rememberSaveable { mutableStateOf(initialMode) }
     AlertDialog(
@@ -242,7 +264,7 @@ internal fun DeletionModeDialog(
 }
 
 @Composable
-private fun EmptyTrash(modifier: Modifier = Modifier) {
+private fun EmptyTrash(modifier: Modifier = Modifier, message: String? = null) {
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
@@ -263,7 +285,8 @@ private fun EmptyTrash(modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                "Свайпайте влево, чтобы пометить фото для удаления",
+                message ?: "Свайпайте влево, чтобы пометить фото для удаления",
+                modifier = Modifier.padding(horizontal = 24.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.outline
             )
@@ -280,7 +303,7 @@ private fun TrashPhotoItem(
 ) {
     Box {
         AsyncImage(
-            model = photo.uri,
+            model = photo.imageRequest(),
             contentDescription = photo.displayName,
             contentScale = ContentScale.Fit,
             modifier = Modifier

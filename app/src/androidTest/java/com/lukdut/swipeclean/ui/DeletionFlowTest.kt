@@ -153,6 +153,136 @@ class DeletionFlowTest {
         assertEquals(DeletionMode.PERMANENT, SettingsRepository(fixture.preferences).load().deletionMode)
     }
 
+    @Test
+    fun editedPhotoIsReturnedToReviewAfterReopening() = Fixture().use { fixture ->
+        fixture.replaceContents()
+        fixture.reopen(expectMarked = false)
+        fixture.assertEditBackInQueue()
+    }
+
+    @Test
+    fun reloadDoesNotReapplyAnInMemoryMarkToAnEdit() = Fixture().use { fixture ->
+        fixture.replaceContents()
+        fixture.onMain { fixture.viewModel.loadPhotos() }
+        fixture.assertEditBackInQueue()
+        fixture.reopen(expectMarked = false)
+        fixture.assertEditBackInQueue()
+    }
+
+    @Test
+    fun changedPhotoBlocksSystemTrashUntilReviewedAgain() =
+        verifyEditBeforeRequest(DeletionMode.SYSTEM_TRASH)
+
+    @Test
+    fun changedPhotoBlocksPermanentDeletionUntilReviewedAgain() =
+        verifyEditBeforeRequest(DeletionMode.PERMANENT)
+
+    @Test
+    fun aDelayedDialogCannotTargetAnEditMadeAfterPreparation() = Fixture().use { fixture ->
+        val viewModel = fixture.viewModel
+        fixture.onMain {
+            viewModel.setDeletionMode(DeletionMode.PERMANENT)
+            viewModel.requestDelete(fixture.resolver)
+        }
+        fixture.awaitRequest()
+        val sender = checkNotNull(viewModel.pendingDeleteSender.value)
+        fixture.replaceContents()
+        runBlocking(Dispatchers.Main) { assertFalse(viewModel.claimDeleteRequest(sender)) }
+        fixture.assertEditBackInQueue()
+    }
+
+    @Test
+    fun batchesStayWithinAndroidLimitAndPreserveSelectionInBothModes() {
+        val photos = (1L..4001L).map { id ->
+            MediaPhoto(id, ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id), "test", 0, 1)
+        }
+        for (mode in DeletionMode.entries) {
+            val batches = generateSequence(DeleteBatch(mode, photos)) { it.next() }.toList()
+            assertEquals(listOf(2000, 2000, 1), batches.map { it.photos.size })
+            assertTrue(batches.all { it.mode == mode })
+            assertEquals(photos, batches.flatMap { it.photos })
+            assertNull(DeleteBatch(mode, photos.take(2000)).next())
+        }
+    }
+
+    @Test
+    fun cancellingSecondDialogPreservesOnlyUnconfirmedPhotosAcrossReopen() = Fixture().use { fixture ->
+        val newer = fixture.markAnotherPhoto()
+        val viewModel = fixture.viewModel
+        fixture.onMain {
+            viewModel.setDeletionMode(DeletionMode.SYSTEM_TRASH)
+            // Exercise the real two-dialog flow with just two app-owned files.
+            viewModel.requestDelete(fixture.resolver, batchSize = 1)
+        }
+        fixture.acceptSystemRequest { fixture.trashedState(newer.uri) == 1 }
+        fixture.onMain {
+            viewModel.onDeleteCompleted()
+            // An Android 14+ permission refresh can overlap the commit of the first batch.
+            viewModel.setAppVisible(true, partialAccess = true)
+        }
+        fixture.awaitRequest()
+        fixture.onMain { viewModel.clearDeleteRequest() }
+        await { !viewModel.isLoading.value && viewModel.markedPhotos.value == listOf(fixture.photo) }
+        fixture.reopen()
+        fixture.assertStillPending()
+        assertEquals(1, fixture.trashedState(newer.uri))
+        assertEquals(listOf(fixture.photo), fixture.viewModel.markedPhotos.value)
+    }
+
+    @Test
+    fun oneEditedPhotoStopsTheWholeRequestAndLeavesOtherMarksIntact() = Fixture().use { fixture ->
+        val unchanged = fixture.markAnotherPhoto()
+        fixture.replaceContents()
+        fixture.onMain {
+            fixture.viewModel.setDeletionMode(DeletionMode.PERMANENT)
+            // The edit belongs to the second batch. The first request must not launch.
+            fixture.viewModel.requestDelete(fixture.resolver, batchSize = 1)
+        }
+        await { !fixture.viewModel.deletePreparation.value.running }
+        assertNull(fixture.viewModel.pendingDeleteSender.value)
+        assertFalse(fixture.viewModel.deletePreparation.value.error.isNullOrBlank())
+        fixture.assertEditBackInQueue(remaining = listOf(unchanged))
+        fixture.reopen(expectMarked = false)
+        fixture.assertEditBackInQueue(remaining = listOf(unchanged))
+    }
+
+    private fun verifyEditBeforeRequest(mode: DeletionMode) = Fixture().use { fixture ->
+        val viewModel = fixture.viewModel
+        // Keep the old snapshot in memory, as when another app writes the file in the background.
+        fixture.replaceContents()
+        fixture.onMain {
+            viewModel.setDeletionMode(mode)
+            viewModel.requestDelete(fixture.resolver)
+        }
+        await { !viewModel.deletePreparation.value.running }
+        assertNull(viewModel.pendingDeleteSender.value)
+        assertFalse(viewModel.deletePreparation.value.error.isNullOrBlank())
+        fixture.assertEditBackInQueue()
+
+        val edited = checkNotNull(viewModel.currentPhoto.value)
+        fixture.onMain { viewModel.markForDeletion() }
+        await { viewModel.markedPhotos.value == listOf(edited) }
+        fixture.onMain { viewModel.requestDelete(fixture.resolver) }
+        fixture.awaitRequest()
+        fixture.onMain { viewModel.clearDeleteRequest() }
+        fixture.reopen()
+        assertEquals(listOf(edited), fixture.viewModel.markedPhotos.value)
+        assertEquals(0, fixture.trashedState())
+    }
+
+    @Test
+    fun lossOfAccessHidesTheBasketButPreservesDecisionsForUnchangedPhotos() = Fixture().use { fixture ->
+        val viewModel = fixture.viewModel
+        fixture.onMain { viewModel.onAccessDenied() }
+        await { viewModel.markedPhotos.value.isEmpty() && viewModel.markedCount.value == 0 }
+        assertNull(viewModel.pendingDeleteSender.value)
+        fixture.assertStillPending()
+
+        fixture.onMain { viewModel.loadPhotos() }
+        await { !viewModel.isLoading.value && viewModel.markedPhotos.value == listOf(fixture.photo) }
+        fixture.assertStillPending()
+    }
+
     private class Fixture : AutoCloseable {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val application = instrumentation.targetContext.applicationContext as Application
@@ -163,6 +293,7 @@ class DeletionFlowTest {
         private val originalTrashReviews = runBlocking {
             db.photoReviewDao().getAll().filter { it.status == PhotoReviewStatus.TRASH }
         }
+        private val generated = mutableListOf<Uri>()
         private var store: ViewModelStore? = null
         val uri: Uri
         val photo: MediaPhoto
@@ -178,23 +309,10 @@ class DeletionFlowTest {
                     AnalysisCoordinator.clearFinishedProgress()
                 }
                 // Preserve preexisting marks, and ensure no system request can include them.
-                db.photoReviewDao().deleteByIds(originalTrashReviews.map { it.mediaStoreId })
+                db.photoReviewDao().deleteAllByStatus(PhotoReviewStatus.TRASH)
             }
             SettingsRepository(preferences).save(PhotoSettings())
-            uri = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "deletion-flow-${System.nanoTime()}.png")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SwipeCleanDeletionFlowTest")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }))
-            val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
-            try {
-                checkNotNull(resolver.openOutputStream(uri)).use {
-                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
-                }
-            } finally { bitmap.recycle() }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            uri = createPhoto()
             open()
             await { viewModel.currentPhoto.value != null }
             photo = checkNotNull(viewModel.currentPhoto.value)
@@ -202,6 +320,67 @@ class DeletionFlowTest {
             onMain { viewModel.markForDeletion() }
             await { viewModel.markedPhotos.value.map { it.id } == listOf(photo.id) }
             assertStillPending()
+        }
+
+        private fun createPhoto(): Uri {
+            val item = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "deletion-flow-${System.nanoTime()}.png")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SwipeCleanDeletionFlowTest")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }))
+            generated.add(item)
+            writeBitmap(item, 8)
+            return item
+        }
+
+        fun markAnotherPhoto(): MediaPhoto {
+            val id = ContentUris.parseId(createPhoto())
+            onMain { viewModel.loadPhotos() }
+            await { !viewModel.isLoading.value && viewModel.currentPhoto.value?.id == id }
+            val other = checkNotNull(viewModel.currentPhoto.value)
+            onMain { viewModel.markForDeletion() }
+            await { viewModel.markedPhotos.value.map { it.id }.toSet() == setOf(photo.id, id) }
+            return other
+        }
+
+        private fun writeBitmap(item: Uri, side: Int) {
+            val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+            try {
+                checkNotNull(resolver.openOutputStream(item, "wt")).use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally { bitmap.recycle() }
+            assertEquals(1, resolver.update(item, ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }, null, null))
+        }
+
+        fun replaceContents() {
+            assertEquals(1, resolver.update(uri, ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }, null, null))
+            writeBitmap(uri, 128)
+            await {
+                resolver.query(uri, arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.SIZE),
+                    null, null, null)?.use {
+                    it.moveToFirst() && it.getLong(0) == photo.id && it.getLong(1) > photo.size
+                } == true
+            }
+        }
+
+        fun assertEditBackInQueue(remaining: List<MediaPhoto> = emptyList()) {
+            await {
+                !viewModel.isLoading.value && viewModel.markedPhotos.value == remaining &&
+                    viewModel.currentPhoto.value?.let { it.id == photo.id && it.size > photo.size } == true
+            }
+            assertNull(viewModel.pendingDeleteSender.value)
+            assertEquals(0, trashedState())
+            assertNull(feedbackDecision())
+            assertTrue(runBlocking {
+                db.photoReviewDao().getAll().none { it.mediaStoreId == photo.id }
+            })
         }
 
         fun onMain(action: () -> Unit) = instrumentation.runOnMainSync { action() }
@@ -232,8 +411,13 @@ class DeletionFlowTest {
 
         fun acceptSystemRequest(completed: () -> Boolean) {
             awaitRequest()
-            check(viewModel.markedPhotos.value.map { it.id } == listOf(photo.id)) {
+            check(viewModel.markedPhotos.value.map { it.id }.toSet() == generated.map { ContentUris.parseId(it) }.toSet()) {
                 "Refusing to launch a system request for anything except the generated fixture"
+            }
+            val sender = checkNotNull(viewModel.pendingDeleteSender.value)
+            runBlocking(Dispatchers.Main) {
+                assertTrue(viewModel.claimDeleteRequest(sender))
+                assertFalse(viewModel.claimDeleteRequest(sender))
             }
             // ui-test-manifest already supplies this empty Activity in the debug APK. Android's
             // media confirmation requires a result caller, but no application screen is needed.
@@ -272,7 +456,7 @@ class DeletionFlowTest {
             return null
         }
 
-        fun trashedState(): Int? = resolver.query(uri, arrayOf(MediaStore.MediaColumns.IS_TRASHED),
+        fun trashedState(item: Uri = uri): Int? = resolver.query(item, arrayOf(MediaStore.MediaColumns.IS_TRASHED),
             Bundle().apply { putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE) }, null)
             ?.use { if (it.moveToFirst()) it.getInt(0) else null }
 
@@ -293,16 +477,20 @@ class DeletionFlowTest {
         override fun close() {
             onMain { store?.clear(); store = null }
             runBlocking {
-                db.photoReviewDao().deleteById(photo.id)
-                db.photoAnalysisDao().deleteByIds(listOf(photo.id))
-                db.openHelper.writableDatabase.execSQL(
-                    "DELETE FROM photo_feedback WHERE mediaStoreId = ?", arrayOf(photo.id))
+                for (item in generated) {
+                    val id = ContentUris.parseId(item)
+                    db.photoReviewDao().deleteById(id)
+                    db.photoAnalysisDao().deleteByIds(listOf(id))
+                    db.openHelper.writableDatabase.execSQL(
+                        "DELETE FROM photo_feedback WHERE mediaStoreId = ?", arrayOf(id))
+                }
                 originalTrashReviews.forEach { db.photoReviewDao().upsert(it) }
             }
-            // Only our synthetic file is ever permanently removed during cleanup.
+            // Only synthetic files created by this fixture are removed during cleanup.
             try {
-                if (trashedState() != null) {
-                    resolver.delete(uri, Bundle().apply {
+                for (item in generated) {
+                    if (trashedState(item) == null) continue
+                    resolver.delete(item, Bundle().apply {
                         putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
                     })
                 }

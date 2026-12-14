@@ -182,14 +182,11 @@ class PhotoAnalysisService : Service() {
 
     private fun promoteForeground(downloading: Boolean) {
         val type = when {
-            downloading && Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            Build.VERSION.SDK_INT >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            else -> 0
+            !downloading && Build.VERSION.SDK_INT >= 35 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         }
         val notification = notification(AnalysisCoordinator.progress.value ?: AnalysisProgress(preparing = true))
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, type)
-        else startForeground(NOTIFICATION_ID, notification)
+        startForeground(NOTIFICATION_ID, notification, type)
     }
 
     private fun notification(progress: AnalysisProgress): Notification {

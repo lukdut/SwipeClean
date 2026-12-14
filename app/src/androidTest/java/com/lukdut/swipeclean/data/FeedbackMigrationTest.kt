@@ -13,6 +13,38 @@ import org.junit.runner.RunWith
 class FeedbackMigrationTest {
     @get:Rule val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), AppDatabase::class.java)
 
+    @Test fun upgradeResetsUnversionedTrashAndRecoversOnlyUnambiguousKeepDecisions() {
+        val name = "review-revision-migration-test"
+        helper.createDatabase(name, 4).apply {
+            execSQL("""INSERT INTO photo_review VALUES
+                (1, 'TRASH', 100), (2, 'KEPT', 200), (3, 'KEPT', 300),
+                (4, 'TRASH', 400), (5, 'KEPT', 500)""")
+            execSQL("""INSERT INTO photo_feedback VALUES
+                ('pending', 1, 'TRASH', NULL, NULL, NULL, 100),
+                ('matching', 2, 'KEPT', NULL, NULL, NULL, 200),
+                ('older', 3, 'KEPT', NULL, NULL, NULL, 299),
+                ('ambiguous1', 5, 'KEPT', NULL, NULL, NULL, 500),
+                ('ambiguous2', 5, 'KEPT', NULL, NULL, NULL, 500),
+                ('confirmed', 6, 'DELETED', NULL, NULL, NULL, 600),
+                ('trashed', 7, 'SYSTEM_TRASH', NULL, NULL, NULL, 700)""")
+            close()
+        }
+        helper.runMigrationsAndValidate(name, 5, true, AppDatabase.MIGRATION_4_5).use { db ->
+            db.query("SELECT mediaStoreId, status, reviewedAt, photoKey FROM photo_review").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(2L, it.getLong(0))
+                assertEquals("KEPT", it.getString(1))
+                assertEquals(200L, it.getLong(2))
+                assertEquals("matching", it.getString(3))
+                assertFalse(it.moveToNext())
+            }
+            db.query("SELECT photoKey FROM photo_feedback ORDER BY mediaStoreId, photoKey").use {
+                val remaining = buildList { while (it.moveToNext()) add(it.getString(0)) }
+                assertEquals(listOf("matching", "older", "ambiguous1", "ambiguous2", "confirmed", "trashed"), remaining)
+            }
+        }
+    }
+
     @Test fun upgradeRecoversReviewTimesAndPreservesPhotosWithoutFeedback() {
         helper.createDatabase("trash-order-migration-test", 3).apply {
             execSQL("INSERT INTO photo_review VALUES (1, 'TRASH'), (2, 'TRASH'), (3, 'KEPT')")

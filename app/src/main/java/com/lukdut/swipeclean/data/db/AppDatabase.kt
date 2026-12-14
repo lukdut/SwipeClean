@@ -10,7 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PhotoReviewEntity::class, PhotoAnalysisEntity::class, PhotoFeedbackEntity::class],
-    version = 4,
+    version = 5,
     autoMigrations = [AutoMigration(from = 1, to = 2)],
     exportSchema = true
 )
@@ -55,13 +55,29 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photo_review ADD COLUMN photoKey TEXT")
+                // Older versions never recorded GENERATION_MODIFIED. Only non-destructive
+                // decisions with a unique matching feedback record can be carried forward.
+                db.execSQL("""UPDATE photo_review SET photoKey = (
+                    SELECT MIN(f.photoKey) FROM photo_feedback f
+                    WHERE f.mediaStoreId = photo_review.mediaStoreId
+                        AND f.decision = 'KEPT' AND f.decidedAt = photo_review.reviewedAt
+                    GROUP BY f.mediaStoreId HAVING COUNT(*) = 1
+                ) WHERE status = 'KEPT'""")
+                db.execSQL("DELETE FROM photo_review WHERE photoKey IS NULL")
+                db.execSQL("DELETE FROM photo_feedback WHERE decision = 'TRASH'")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "swipeclean.db"
-                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { INSTANCE = it }
             }
     }
 }

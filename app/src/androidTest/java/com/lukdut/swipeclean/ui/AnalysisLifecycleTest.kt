@@ -2,6 +2,7 @@ package com.lukdut.swipeclean.ui
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -19,6 +20,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.lukdut.swipeclean.MainActivity
 import com.lukdut.swipeclean.analysis.AnalysisCoordinator
 import com.lukdut.swipeclean.analysis.PhotoAnalysisService
+import com.lukdut.swipeclean.data.MediaStoreRepository
 import com.lukdut.swipeclean.data.SortOrder
 import com.lukdut.swipeclean.data.TestModelFixture
 import com.lukdut.swipeclean.data.db.AppDatabase
@@ -111,7 +113,12 @@ class AnalysisLifecycleTest {
             val paused = viewModel.analysisProgress.value
             assertFalse(paused.running)
             assertTrue("Expected an interrupted pass", paused.remaining > 0)
-            val savedAtPause = runBlocking { AppDatabase.getInstance(context).photoAnalysisDao().getAll().size }
+            // A partial grant or a previous run can leave cached rows outside the visible gallery.
+            val savedAtPause = runBlocking {
+                val model = TestModelFixture.spec(context)
+                val cached = AppDatabase.getInstance(context).photoAnalysisDao().getAll().associateBy { it.mediaStoreId }
+                MediaStoreRepository(context).loadAllPhotos().count { cached[it.id]?.isComplete(it, model) == true }
+            }
             assertEquals(paused.analyzed, savedAtPause)
             await { notifications.activeNotifications.none { it.id == PhotoAnalysisService.NOTIFICATION_ID } }
             instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
@@ -183,6 +190,9 @@ class AnalysisLifecycleTest {
                 }
             }
             scenario?.close()
+            runBlocking {
+                AppDatabase.getInstance(context).photoAnalysisDao().deleteByIds(uris.map { ContentUris.parseId(it) })
+            }
             uris.forEach { resolver.delete(it, null, null) }
         }
     }

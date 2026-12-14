@@ -7,12 +7,16 @@ import com.lukdut.swipeclean.data.db.PhotoFeedbackEntity
 import com.lukdut.swipeclean.data.db.PhotoReviewEntity
 import com.lukdut.swipeclean.data.db.PhotoReviewStatus
 
+// Leave space for additional parameters on SQLite builds limited to 999 bindings.
+private const val SQL_BATCH_SIZE = 500
+
 class PhotoFeedbackRepository(private val db: AppDatabase) {
     private val feedback = db.photoFeedbackDao()
+    private val reviews = db.photoReviewDao()
 
     suspend fun review(photo: MediaPhoto, status: PhotoReviewStatus, now: Long = System.currentTimeMillis()) =
         db.withTransaction {
-            db.photoReviewDao().upsert(PhotoReviewEntity(photo.id, status, now))
+            reviews.upsert(PhotoReviewEntity(photo.id, status, now, photo.reviewKey()))
             // Preserve the actual producer version. Consumers filter by the active model.
             val cached = db.photoAnalysisDao().getById(photo.id)?.takeIf { it.matches(photo) &&
                 it.embeddingVersion != null && PhotoEmbedding.decode(it.embedding, it.embedding?.size ?: 0) != null }
@@ -22,18 +26,48 @@ class PhotoFeedbackRepository(private val db: AppDatabase) {
             feedback.trim(decision.name)
         }
 
+    /** A missing photo may just be outside the current permission scope. Only compare visible rows. */
+    suspend fun reconcileReviews(photos: List<MediaPhoto>): Map<Long, PhotoReviewEntity> = db.withTransaction {
+        val saved = reviews.getAll().associateBy { it.mediaStoreId }
+        val valid = mutableMapOf<Long, PhotoReviewEntity>()
+        val stale = mutableListOf<Long>()
+        for (photo in photos) {
+            val review = saved[photo.id] ?: continue
+            val key = photo.reviewKey()
+            when {
+                review.photoKey == key -> valid[photo.id] = review
+                // Upgrade a v4 keep decision once its old revision key can be checked.
+                review.status == PhotoReviewStatus.KEPT && review.photoKey == photo.feedbackKey() -> {
+                    val upgraded = review.copy(photoKey = key)
+                    reviews.upsert(upgraded)
+                    valid[photo.id] = upgraded
+                }
+                else -> stale.add(photo.id)
+            }
+        }
+        stale.chunked(SQL_BATCH_SIZE).forEach { batch ->
+            clearReviews(batch)
+            db.photoAnalysisDao().deleteByIds(batch)
+        }
+        valid
+    }
+
+    private suspend fun clearReviews(batch: List<Long>) {
+        reviews.deleteByIds(batch)
+        feedback.undoTrash(batch)
+    }
+
     suspend fun restore(ids: Collection<Long>) = db.withTransaction {
-        db.photoReviewDao().deleteByIds(ids)
-        feedback.undoTrash(ids)
+        ids.chunked(SQL_BATCH_SIZE).forEach { clearReviews(it) }
     }
 
     suspend fun undoReview(photo: MediaPhoto) = db.withTransaction {
-        db.photoReviewDao().deleteById(photo.id)
+        reviews.deleteById(photo.id)
         feedback.undoReview(photo.feedbackKey())
     }
 
     suspend fun resetProgress() = db.withTransaction {
-        db.photoReviewDao().deleteAll()
+        reviews.deleteAll()
         feedback.undoAllTrash()
     }
 
@@ -48,29 +82,30 @@ class PhotoFeedbackRepository(private val db: AppDatabase) {
         }
     }
 
-    suspend fun deleted(photos: List<MediaPhoto>) = db.withTransaction {
-        feedback.confirmDeleted(photos.map { it.feedbackKey() })
-        feedback.trim(FeedbackDecision.DELETED.name)
-        db.photoReviewDao().deleteByIds(photos.map { it.id })
-        db.photoAnalysisDao().deleteByIds(photos.map { it.id })
-    }
+    suspend fun deleted(photos: List<MediaPhoto>) = confirmRemoval(photos, FeedbackDecision.DELETED)
 
-    suspend fun systemTrashed(photos: List<MediaPhoto>) = db.withTransaction {
-        feedback.confirmSystemTrash(photos.map { it.feedbackKey() })
-        feedback.trim(FeedbackDecision.SYSTEM_TRASH.name)
-        db.photoReviewDao().deleteByIds(photos.map { it.id })
-        db.photoAnalysisDao().deleteByIds(photos.map { it.id })
-    }
+    suspend fun systemTrashed(photos: List<MediaPhoto>) = confirmRemoval(photos, FeedbackDecision.SYSTEM_TRASH)
+
+    private suspend fun confirmRemoval(photos: List<MediaPhoto>, decision: FeedbackDecision) =
+        db.withTransaction {
+            photos.chunked(SQL_BATCH_SIZE).forEach { batch ->
+                val ids = batch.map { it.id }
+                feedback.confirmRemoval(batch.map { it.feedbackKey() }, decision.name)
+                reviews.deleteByIds(ids)
+                db.photoAnalysisDao().deleteByIds(ids)
+            }
+            feedback.trim(decision.name)
+        }
 
     suspend fun reconcilePendingSystemTrash(ids: Collection<Long>) = db.withTransaction {
         if (ids.isEmpty()) return@withTransaction
         // Recover an interrupted result callback only from rows positively identified as
         // trashed by MediaStore. A later explicit review takes precedence over recovery.
         val pending = ids.toSet().intersect(
-            db.photoReviewDao().getIdsByStatus(PhotoReviewStatus.TRASH).toSet())
-        pending.chunked(500).forEach { batch ->
+            reviews.getIdsByStatus(PhotoReviewStatus.TRASH).toSet())
+        pending.chunked(SQL_BATCH_SIZE).forEach { batch ->
             feedback.confirmSystemTrashByIds(batch)
-            db.photoReviewDao().deleteByIds(batch)
+            reviews.deleteByIds(batch)
             db.photoAnalysisDao().deleteByIds(batch)
         }
         if (pending.isNotEmpty()) feedback.trim(FeedbackDecision.SYSTEM_TRASH.name)
@@ -80,7 +115,6 @@ class PhotoFeedbackRepository(private val db: AppDatabase) {
         // Normal MediaStore queries exclude trashed files. A visible file has returned from
         // system trash; the earlier decision must no longer influence recommendations.
         // Match the ID because moving out of trash can change the file's revision key.
-        // Keep below the SQLite bind limit even for galleries with thousands of files.
-        availableIds.chunked(500).forEach { feedback.undoSystemTrash(it) }
+        availableIds.chunked(SQL_BATCH_SIZE).forEach { feedback.undoSystemTrash(it) }
     }
 }

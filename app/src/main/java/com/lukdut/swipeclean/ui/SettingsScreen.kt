@@ -1,6 +1,5 @@
 package com.lukdut.swipeclean.ui
 
-import android.os.Build
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -88,7 +87,7 @@ fun SettingsScreen(
     onCheckModelUpdate: () -> Unit = {},
     onUpdateModel: () -> Unit = {},
     onDeletionMode: (DeletionMode) -> Unit = {},
-    systemTrashSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    systemTrashSupported: Boolean = true
 ) {
     var showResetConfirmation by rememberSaveable { mutableStateOf(false) }
     var showForgetConfirmation by rememberSaveable { mutableStateOf(false) }

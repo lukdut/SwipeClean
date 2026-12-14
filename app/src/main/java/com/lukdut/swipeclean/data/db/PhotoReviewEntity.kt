@@ -10,5 +10,6 @@ enum class PhotoReviewStatus { KEPT, TRASH }
 data class PhotoReviewEntity(
     @PrimaryKey val mediaStoreId: Long,
     val status: PhotoReviewStatus,
-    @ColumnInfo(defaultValue = "0") val reviewedAt: Long = 0
+    @ColumnInfo(defaultValue = "0") val reviewedAt: Long = 0,
+    val photoKey: String? = null
 )

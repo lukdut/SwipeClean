@@ -4,7 +4,7 @@ import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
 import android.content.IntentSender
-import android.os.Build
+import android.provider.MediaStore
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -31,9 +31,9 @@ import com.lukdut.swipeclean.data.PhotoFeedbackRepository
 import com.lukdut.swipeclean.data.UnwantedPhotoScorer
 import com.lukdut.swipeclean.data.ageDays
 import com.lukdut.swipeclean.data.feedbackKey
+import com.lukdut.swipeclean.data.reviewKey
 import com.lukdut.swipeclean.data.db.AppDatabase
 import com.lukdut.swipeclean.data.db.PhotoAnalysisEntity
-import com.lukdut.swipeclean.data.db.PhotoReviewEntity
 import com.lukdut.swipeclean.data.db.PhotoReviewStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -63,8 +63,13 @@ data class ProgressResetState(
     val error: String? = null
 )
 
-data class DeletePreparation(val running: Boolean = false, val completed: Int = 0, val total: Int = 0,
-    val error: String? = null)
+data class DeletePreparation(
+    val running: Boolean = false,
+    val completed: Int = 0,
+    val total: Int = 0,
+    val error: String? = null,
+    val saving: Boolean = false
+)
 
 data class SwipeUiState(
     val currentPhoto: MediaPhoto? = null,
@@ -94,8 +99,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val analysisHistory = AnalysisHistoryRepository(application.getSharedPreferences(
         AnalysisHistoryRepository.PREFERENCES_NAME, Context.MODE_PRIVATE))
     private val reviewMutex = Mutex()
-    // Apply in-session decisions even if a reload overlaps a pending database write.
-    private val reviewOverrides = mutableMapOf<Long, PhotoReviewEntity?>()
     private val undoHistory = mutableListOf<MediaPhoto>()
     private var undoing = false
     private var undoError: String? = null
@@ -113,8 +116,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var loadGeneration = 0
     private var reviewVisible = false
     private var appVisible = false
-    private var deleteRequestedPhotos: List<MediaPhoto> = emptyList()
-    private var deleteRequestedMode: DeletionMode? = null
+    private var pendingBatch: DeleteBatch? = null
+    private var requestLaunched = false
+    private var refreshPending = false
+    private var accessDenied = false
 
     private val _settings = MutableStateFlow(settingsRepository.load())
     private val _allPhotos = MutableStateFlow<List<MediaPhoto>>(emptyList())
@@ -161,7 +166,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val swipeProgress = _queue.map { it.index to it.photos.size }
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0 to 0)
-    val isDone = _queue.map { it.photos.isNotEmpty() && it.index >= it.photos.size }
+    val isDone = _swipeUiState.map { it.isDone }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     init {
@@ -211,8 +216,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun loadPhotos() = loadPhotos(onlyIfChanged = false)
 
     private fun loadPhotos(onlyIfChanged: Boolean) {
+        accessDenied = false
         if (_progressReset.value.running || undoing || _deletePreparation.value.running ||
-            _pendingDeleteSender.value != null) return
+            _pendingDeleteSender.value != null) {
+            refreshPending = true
+            return
+        }
+        refreshPending = false
         val generation = ++loadGeneration
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
@@ -221,27 +231,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 var photos = repository.loadAllPhotos()
                 if (onlyIfChanged && photosLoaded && photos == _allPhotos.value) return@launch
+                // A changed permission scope may have brought back previously hidden marks.
+                // Require a fresh tap in the basket before starting a new deletion.
+                _deletionModePrompt.value = false
                 AnalysisCoordinator.clearFinishedProgress()
                 val reviews = reviewMutex.withLock {
-                    val pendingIds = dao.getAll().filter { it.status == PhotoReviewStatus.TRASH }.map { it.mediaStoreId }
+                    val pendingIds = dao.getIdsByStatus(PhotoReviewStatus.TRASH)
                     // Android may have completed a request while this process was gone.
                     // Only an actual trash flag confirms a move; missing files prove nothing.
                     val systemTrashedIds = repository.loadSystemTrashedIds(pendingIds)
                     feedbackRepository.reconcilePendingSystemTrash(systemTrashedIds)
-                    systemTrashedIds.forEach { reviewOverrides[it] = null }
                     photos = photos.filterNot { it.id in systemTrashedIds }
                     // A photo visible again may have been restored through the system gallery.
                     feedbackRepository.reconcileSystemTrash(photos.map { it.id })
-                    dao.getAll().associateBy { it.mediaStoreId }.toMutableMap()
+                    // Pending writes use the same mutex. Never overlay an old in-memory
+                    // decision on a revision that the database just invalidated.
+                    feedbackRepository.reconcileReviews(photos)
                 }
                 val cached = analysisDao.getAll()
-                reviewOverrides.forEach { (id, review) ->
-                    if (review == null) reviews.remove(id) else reviews[id] = review
-                }
                 // Missing media may simply be outside the user's current permission scope.
                 _allPhotos.value = photos
-                val availableKeys = photos.mapTo(hashSetOf()) { it.feedbackKey() }
-                undoHistory.removeAll { it.feedbackKey() !in availableKeys }
+                undoHistory.retainAll(photos.toHashSet())
                 _markedAt.value = photos.mapNotNull { photo ->
                     reviews[photo.id]?.takeIf { it.status == PhotoReviewStatus.TRASH }
                         ?.let { photo.id to it.reviewedAt }
@@ -277,8 +287,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setDeletionMode(mode: DeletionMode) {
-        if (_deletePreparation.value.running || _pendingDeleteSender.value != null ||
-            (mode == DeletionMode.SYSTEM_TRASH && Build.VERSION.SDK_INT < Build.VERSION_CODES.R)) return
+        if (_deletePreparation.value.running || _pendingDeleteSender.value != null) return
         // A removal preference must not reorder the photo currently being reviewed.
         _settings.value = _settings.value.copy(deletionMode = mode, deletionModeConfirmed = true)
         settingsRepository.save(_settings.value)
@@ -326,7 +335,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 applyCachedAnalysis(_allPhotos.value, analysisDao.getAll())
                 // Wait for pending swipe writes before clearing the saved decisions.
                 reviewMutex.withLock { feedbackRepository.resetProgress() }
-                reviewOverrides.clear()
                 undoHistory.clear()
                 undoError = null
                 _markedAt.value = emptyMap()
@@ -343,6 +351,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _progressReset.update { it.copy(running = false) }
                 _isLoading.value = false
+                refreshIfPending()
             }
         }
     }
@@ -393,10 +402,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setAppVisible(visible: Boolean) {
+    fun setAppVisible(visible: Boolean, partialAccess: Boolean = false) {
         appVisible = visible
-        // Discover photos taken while this activity was in the background.
-        if (visible && photosLoaded) loadPhotos(onlyIfChanged = true)
+        if (!visible) return
+        // The selected set can change while the grant itself stays unchanged.
+        if (partialAccess) hideGallery()
+        loadPhotos(onlyIfChanged = photosLoaded)
+    }
+
+    fun onAccessDenied() {
+        appVisible = false
+        accessDenied = true
+        refreshPending = false
+        pauseAnalysis()
+        deletePreparationJob?.cancel()
+        clearDeleteRequest()
+        _deletionModePrompt.value = false
+        undoHistory.clear()
+        hideGallery()
+    }
+
+    private fun hideGallery() {
+        loadJob?.cancel()
+        _deletionModePrompt.value = false
+        photosLoaded = false
+        _allPhotos.value = emptyList()
+        _markedAt.value = emptyMap()
+        _queue.value = PhotoQueue()
+        publishSwipeState()
+    }
+
+    private fun refreshIfPending() {
+        if (refreshPending && !accessDenied) loadPhotos()
     }
 
     fun checkModelUpdate() {
@@ -516,7 +553,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else null
         // A single emission switches the photo and its caption together, including an absent caption.
         _swipeUiState.value = SwipeUiState(queue.current, queue.next, queue.index to queue.photos.size,
-            queue.photos.isNotEmpty() && queue.index >= queue.photos.size, settings.sortOrder, reason,
+            _allPhotos.value.isNotEmpty() && queue.index >= queue.photos.size, settings.sortOrder, reason,
             canUndo = undoHistory.isNotEmpty() && !undoing, undoing = undoing, undoError = undoError)
     }
 
@@ -532,11 +569,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _progressReset.value = ProgressResetState()
         _feedbackReset.value = ProgressResetState()
         val reviewedAt = System.currentTimeMillis()
-        reviewOverrides[photo.id] = PhotoReviewEntity(photo.id, status, reviewedAt)
         viewModelScope.launch {
             reviewMutex.withLock { feedbackRepository.review(photo, status, reviewedAt) }
         }
-        if (status == PhotoReviewStatus.TRASH) _markedAt.update { it + (photo.id to reviewedAt) }
+        if (status == PhotoReviewStatus.TRASH) {
+            _deletePreparation.value = DeletePreparation()
+            _markedAt.update { it + (photo.id to reviewedAt) }
+        }
         _queue.update { it.advance() }
         publishSwipeState()
     }
@@ -551,10 +590,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // Wait for the original swipe write, then remove its decision and feedback together.
                 reviewMutex.withLock { feedbackRepository.undoReview(photo) }
-                reviewOverrides[photo.id] = null
-                undoHistory.removeAt(undoHistory.lastIndex)
+                undoHistory.remove(photo)
                 _markedAt.update { it - photo.id }
-                _queue.update { it.returnTo(photo) }
+                if (photo in _allPhotos.value) _queue.update { it.returnTo(photo) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -562,6 +600,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 undoing = false
                 publishSwipeState()
+                refreshIfPending()
             }
         }
     }
@@ -577,7 +616,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun restore(ids: Set<Long>) {
         if (undoing || ids.isEmpty() || _isLoading.value || _deletePreparation.value.running || _pendingDeleteSender.value != null) return
         undoHistory.removeAll { it.id in ids }
-        ids.forEach { reviewOverrides[it] = null }
         viewModelScope.launch { reviewMutex.withLock { feedbackRepository.restore(ids) } }
         _markedAt.update { it - ids }
         _queue.update { queue -> queue.restore(_allPhotos.value.filter { it.id in ids }) }
@@ -588,22 +626,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun requestDelete(contentResolver: ContentResolver) {
+    internal fun requestDelete(contentResolver: ContentResolver, batchSize: Int = MEDIA_REQUEST_LIMIT) {
         if (undoing || _isLoading.value || _deletePreparation.value.running || _pendingDeleteSender.value != null) return
         val photos = _allPhotos.value.filter { it.id in _markedAt.value }
         if (photos.isEmpty()) return
-        val mode = _settings.value.deletionMode
-        if (!_settings.value.deletionModeConfirmed ||
-            (mode == DeletionMode.SYSTEM_TRASH && Build.VERSION.SDK_INT < Build.VERSION_CODES.R)) {
+        if (!_settings.value.deletionModeConfirmed) {
             _deletionModePrompt.value = true
             return
         }
-        _deletePreparation.value = DeletePreparation(running = true, total = photos.size)
+        prepareDeleteBatch(DeleteBatch(_settings.value.deletionMode, photos, batchSize), contentResolver)
+    }
+
+    private fun prepareDeleteBatch(batch: DeleteBatch, contentResolver: ContentResolver) {
+        val photos = batch.photos
+        val mode = batch.mode
+        _deletePreparation.value = DeletePreparation(running = true, completed = batch.offset, total = batch.total)
         deletePreparationJob = viewModelScope.launch {
             try {
                 AnalysisCoordinator.pauseAndJoin()
-                // Finish pending review writes and capture features while the files still exist.
-                reviewMutex.withLock { }
+                // Wait for swipe writes, then check the saved decisions and live MediaStore
+                // before extracting features from any file that may have been replaced.
+                val candidates = if (batch.offset == 0) batch.selection else photos
+                val marked = reviewMutex.withLock {
+                    val marks = dao.getAll().associateBy { it.mediaStoreId }
+                    candidates.all { photo ->
+                        val mark = marks[photo.id]
+                        mark?.status == PhotoReviewStatus.TRASH && mark.photoKey == photo.reviewKey()
+                    }
+                }
+                if (!marked || !repository.revisionsMatch(candidates)) {
+                    requestReviewAgain()
+                    return@launch
+                }
                 try {
                     // Deletion must never trigger a model download or wait for the internet.
                     modelRepository.initialize()
@@ -617,7 +671,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                     feedbackRepository.saveAnalysis(listOf(PhotoAnalysisEntity.from(photo, it)))
                                 }
                             }
-                            _deletePreparation.update { it.copy(completed = index + 1) }
+                            _deletePreparation.update { it.copy(completed = batch.offset + index + 1) }
                         }
                     } }
                 } catch (e: CancellationException) {
@@ -627,32 +681,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     Log.w("SwipeClean", "Could not capture deletion feedback", e)
                 }
                 ensureActive()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val uris = photos.map { it.uri }
-                    val pendingIntent = when (mode) {
-                        DeletionMode.SYSTEM_TRASH -> android.provider.MediaStore.createTrashRequest(contentResolver, uris, true)
-                        DeletionMode.PERMANENT -> android.provider.MediaStore.createDeleteRequest(contentResolver, uris)
-                    }
-                    deleteRequestedPhotos = photos
-                    deleteRequestedMode = mode
-                    _pendingDeleteSender.value = pendingIntent.intentSender
-                } else {
-                    val deletedIds = mutableSetOf<Long>()
-                    try {
-                        photos.forEach { photo ->
-                            try {
-                                if (withContext(Dispatchers.IO) { contentResolver.delete(photo.uri, null, null) } > 0)
-                                    deletedIds.add(photo.id)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                // Keep unsuccessful deletions in the basket.
-                            }
-                        }
-                    } finally {
-                        removeDeleted(photos.filter { it.id in deletedIds }, DeletionMode.PERMANENT)
-                    }
+                // Preparing recommendation features can take minutes. Verify again immediately
+                // before building the system request, including every subsequent batch.
+                if (!repository.revisionsMatch(photos)) {
+                    requestReviewAgain()
+                    return@launch
                 }
+                val uris = photos.map { it.uri }
+                val sender = when (mode) {
+                    DeletionMode.SYSTEM_TRASH -> MediaStore.createTrashRequest(contentResolver, uris, true)
+                    DeletionMode.PERMANENT -> MediaStore.createDeleteRequest(contentResolver, uris)
+                }.intentSender
+                pendingBatch = batch
+                requestLaunched = false
+                _pendingDeleteSender.value = sender
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -663,6 +705,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _deletePreparation.update { it.copy(running = false) }
                 AnalysisCoordinator.clearFinishedProgress()
                 refreshAnalysisProgress()
+                refreshIfPending()
             }
         }
     }
@@ -671,41 +714,81 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         deletePreparationJob?.cancel()
     }
 
-    fun onDeleteCompleted() {
-        deleteRequestedMode?.let { removeDeleted(deleteRequestedPhotos, it) }
-        clearDeleteRequest()
+    private fun requestReviewAgain() {
+        _deletePreparation.update { it.copy(error =
+            "Некоторые фото изменились или стали недоступны. Проверьте корзину ещё раз. Изменённые фото вернутся на просмотр.") }
+        loadPhotos()
     }
 
-    private fun removeDeleted(deletedPhotos: List<MediaPhoto>, mode: DeletionMode) {
-        if (deletedPhotos.isEmpty()) return
-        val ids = deletedPhotos.map { it.id }.toSet()
-        undoHistory.removeAll { it.id in ids }
-        pauseAnalysis()
-        ids.forEach {
-            reviewOverrides[it] = null
-            analysisResults.remove(it)
+    // Only the first resumed Activity may launch a given confirmation dialog.
+    suspend fun claimDeleteRequest(sender: IntentSender): Boolean {
+        val batch = pendingBatch ?: return false
+        if (requestLaunched || sender != _pendingDeleteSender.value) return false
+        // The app could have been in the background between preparation and launch.
+        val current = try {
+            repository.revisionsMatch(batch.photos)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
+        if (batch !== pendingBatch || requestLaunched) return false
+        if (!current) {
+            clearDeleteRequest()
+            requestReviewAgain()
+            return false
+        }
+        requestLaunched = true
+        return true
+    }
+
+    fun onDeleteCompleted() {
+        val batch = pendingBatch ?: return
+        _deletePreparation.update { it.copy(running = true, saving = true) }
+        clearDeleteRequest()
         viewModelScope.launch {
-            AnalysisCoordinator.pauseAndJoin()
-            reviewMutex.withLock {
-                when (mode) {
-                    DeletionMode.SYSTEM_TRASH -> feedbackRepository.systemTrashed(deletedPhotos)
-                    DeletionMode.PERMANENT -> feedbackRepository.deleted(deletedPhotos)
+            try {
+                // Commit only this approved batch. Cancelling the next dialog leaves all
+                // remaining decisions in Room, even if the process is subsequently killed.
+                reviewMutex.withLock {
+                    when (batch.mode) {
+                        DeletionMode.SYSTEM_TRASH -> feedbackRepository.systemTrashed(batch.photos)
+                        DeletionMode.PERMANENT -> feedbackRepository.deleted(batch.photos)
+                    }
                 }
+                removeDeleted(batch.photos)
+                val next = batch.next()
+                if (next != null && !accessDenied) {
+                    prepareDeleteBatch(next, getApplication<Application>().contentResolver)
+                    return@launch
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _deletePreparation.update { it.copy(error = "Не удалось обновить корзину. Проверьте оставшиеся фото.") }
+                refreshPending = true
             }
-            AnalysisCoordinator.clearFinishedProgress()
-            refreshAnalysisProgress()
+            _deletePreparation.update { it.copy(running = false, saving = false) }
+            refreshIfPending()
         }
+    }
+
+    private fun removeDeleted(deletedPhotos: List<MediaPhoto>) {
+        val ids = deletedPhotos.mapTo(hashSetOf()) { it.id }
+        undoHistory.removeAll { it.id in ids }
+        ids.forEach { analysisResults.remove(it) }
         _markedAt.update { it - ids }
         _allPhotos.update { photos -> photos.filter { it.id !in ids } }
         _queue.update { it.without(ids) }
         publishSwipeState()
+        AnalysisCoordinator.clearFinishedProgress()
         refreshAnalysisProgress()
     }
 
     fun clearDeleteRequest() {
-        deleteRequestedPhotos = emptyList()
-        deleteRequestedMode = null
+        pendingBatch = null
+        requestLaunched = false
         _pendingDeleteSender.value = null
+        refreshIfPending()
     }
 }

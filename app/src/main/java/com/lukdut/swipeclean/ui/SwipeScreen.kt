@@ -91,6 +91,7 @@ import coil.request.ImageRequest
 import coil.size.Size
 import com.lukdut.swipeclean.data.MediaPhoto
 import com.lukdut.swipeclean.data.SortOrder
+import com.lukdut.swipeclean.data.reviewKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Date
@@ -114,7 +115,8 @@ fun SwipeScreen(
     viewModel: AppViewModel,
     onOpenTrash: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenAnalysis: () -> Unit
+    onOpenAnalysis: () -> Unit,
+    onReselectPhotos: (() -> Unit)? = null
 ) {
     val swipeState by viewModel.swipeUiState.collectAsState()
     val currentPhoto = swipeState.currentPhoto
@@ -149,7 +151,7 @@ fun SwipeScreen(
             val request = ImageRequest.Builder(context)
                 .data(photo.uri)
                 .size(Size.ORIGINAL)
-                .memoryCacheKey(photo.uri.toString())
+                .memoryCacheKey(photo.reviewKey())
                 .build()
             context.imageLoader.enqueue(request)
         }
@@ -190,6 +192,19 @@ fun SwipeScreen(
                         containerColor = MaterialTheme.colorScheme.surface
                     )
                 )
+                if (onReselectPhotos != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Доступны только выбранные фото",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        TextButton(onClick = onReselectPhotos) { Text("Изменить выбор") }
+                    }
+                }
                 if (analysis.running || (!analysis.completed && analysis.remaining > 0 &&
                         sortOrder == SortOrder.ByPotentiallyUnwanted)) {
                     val completed = analysis.analyzed + analysis.skipped
@@ -347,12 +362,12 @@ internal fun SwipeContent(
 ) {
     val coroutineScope = rememberCoroutineScope()
     val dismissedPhotos = remember { mutableStateListOf<DismissedPhoto>() }
-    val zoomState = remember(currentPhoto.id) { PhotoZoomState() }
-    var dragOffset by remember(currentPhoto.id) { mutableStateOf(Offset.Zero) }
-    var isDragging by remember(currentPhoto.id) { mutableStateOf(false) }
-    var isDismissed by remember(currentPhoto.id) { mutableStateOf(false) }
-    var returnAnimation by remember(currentPhoto.id) { mutableStateOf<Job?>(null) }
-    val animatedOffset = remember(currentPhoto.id) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val zoomState = remember(currentPhoto) { PhotoZoomState() }
+    var dragOffset by remember(currentPhoto) { mutableStateOf(Offset.Zero) }
+    var isDragging by remember(currentPhoto) { mutableStateOf(false) }
+    var isDismissed by remember(currentPhoto) { mutableStateOf(false) }
+    var returnAnimation by remember(currentPhoto) { mutableStateOf<Job?>(null) }
+    val animatedOffset = remember(currentPhoto) { Animatable(Offset.Zero, Offset.VectorConverter) }
     val visualOffset = if (isDragging) dragOffset else animatedOffset.value
 
     fun dismissPhoto(keep: Boolean) {
@@ -380,7 +395,7 @@ internal fun SwipeContent(
         }
     }
 
-    DisposableEffect(currentPhoto.id) {
+    DisposableEffect(currentPhoto) {
         onDispose { returnAnimation?.cancel() }
     }
 
@@ -436,10 +451,10 @@ internal fun SwipeContent(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput("tap_${currentPhoto.id}") {
+                    .pointerInput(currentPhoto) {
                         detectTapGestures(onTap = { if (!isDismissed) zoomState.reset() })
                     }
-                    .pointerInput(currentPhoto.id, cardWidthPx, actionsEnabled) {
+                    .pointerInput(currentPhoto, cardWidthPx, actionsEnabled) {
                         if (!actionsEnabled) return@pointerInput
                         detectPhotoGestures(
                             isZoomed = { zoomState.isZoomed },
@@ -713,7 +728,7 @@ private fun PhotoCard(
         modifier = modifier.background(MaterialTheme.colorScheme.background).clipToBounds()
     ) {
         AsyncImage(
-            model = photo.uri,
+            model = photo.imageRequest(),
             contentDescription = photo.displayName,
             contentScale = ContentScale.Fit,
             onSuccess = { zoomState?.imageSize = it.painter.intrinsicSize },
